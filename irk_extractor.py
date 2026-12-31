@@ -24,6 +24,7 @@ import ctypes
 import os
 import pathlib
 import select
+import signal
 import socket
 import struct
 import subprocess
@@ -53,13 +54,17 @@ _NEW_IRK_FMT = struct.Struct("<B6s6sB16s")        # store_hint, rpa, identity, t
 #   [14:30] IRK           16-byte little-endian
 
 # MGMT event codes
+_MGMT_EV_NEW_LINK_KEY         = 0x0009
+_MGMT_EV_NEW_LONG_TERM_KEY    = 0x000A
 _MGMT_EV_USER_CONFIRM_REQUEST = 0x000F
+_MGMT_EV_AUTH_FAILED          = 0x0011
 
 # MGMT write opcodes
 _MGMT_OP_SET_POWERED        = 0x0005  # power off required before toggling BR/EDR
 _MGMT_OP_SET_DISCOVERABLE   = 0x0006
 _MGMT_OP_SET_CONNECTABLE    = 0x0007
 _MGMT_OP_SET_BONDABLE       = 0x0009
+_MGMT_OP_SET_SSP            = 0x000B  # kernel clears SSP whenever BR/EDR is disabled
 _MGMT_OP_SET_LE             = 0x000D
 _MGMT_OP_SET_ADVERTISING    = 0x0029  # kernel-managed LE advertising (no bluetoothd)
 _MGMT_OP_SET_IO_CAPABILITY  = 0x0018  # was incorrectly 0x0024 (STOP_DISCOVERY)
@@ -81,6 +86,7 @@ class Device:
     address: str
     name: str
     irk_le: str | None   # little-endian hex as stored by BlueZ
+    bonded: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -94,11 +100,11 @@ def irk_le_to_be(le_hex: str) -> str:
 
 def resolve_rpa(irk_bytes: bytes, rpa_mac: str) -> bool:
     """
-    Return True if irk_bytes (BlueZ little-endian order) resolves rpa_mac.
+    Return True if irk_bytes (big-endian, i.e. Bermuda order) resolves rpa_mac.
 
     Implements BLE spec Vol 6 Part B §1.3.2.1 ah(), matching kernel smp.c:
       r' = 13 zero bytes || prand
-      hash = AES(irk, r')[13:16] reversed
+      hash = AES(irk, r')[13:16]
     """
     mac = bytes(int(x, 16) for x in rpa_mac.split(":"))
     r_prime = bytes(13) + mac[0:3]   # prand = upper 3 bytes of MAC string
@@ -111,6 +117,44 @@ def resolve_rpa(irk_bytes: bytes, rpa_mac: str) -> bool:
 def _bdaddr(raw: bytes) -> str:
     """6-byte little-endian bdaddr_t → 'AA:BB:CC:DD:EE:FF'."""
     return ":".join(f"{b:02X}" for b in reversed(raw))
+
+
+def check_irk(irk_raw: bytes, rpa_le: bytes) -> str:
+    """
+    Check a captured IRK against the address the phone connected from.
+    Both arguments are little-endian, as delivered in the MGMT New IRK event.
+    """
+    # The kernel sends an all-zero RPA if the peer used a fixed address.
+    if rpa_le[5] >> 6 != 0b01:
+        return "unverified (the device did not connect from a resolvable address)"
+    if not CRYPTO_OK:
+        return "unverified (install python3-cryptography to enable this check)"
+    if resolve_rpa(irk_raw[::-1], _bdaddr(rpa_le)):
+        return "verified"
+    return "MISMATCH - this IRK does not match the address the device connected from"
+
+
+def report_irk_event(params: bytes, seen_irks: set[str], raw: bool = False) -> None:
+    """Print the IRK from a MGMT New IRK event, once per key."""
+    store_hint, rpa_le, identity_le, _, irk_raw = _NEW_IRK_FMT.unpack_from(params)
+    label = _bdaddr(identity_le if any(identity_le) else rpa_le)
+    if irk_raw in (bytes(16), b"\xff" * 16):
+        print(f"\n{label} sent an empty IRK, so it cannot be tracked by IRK.\n")
+        return
+    irk_le = irk_raw.hex()
+    if irk_le in seen_irks:
+        return
+    seen_irks.add(irk_le)
+
+    print(f"\n=== IRK captured for {label} ===")
+    print("# Paste into Home Assistant configuration.yaml:")
+    print("known_irks:")
+    print(f'  - irk: "{irk_le_to_be(irk_le)}"  # {label}')
+    print(f"  # IRK check: {check_irk(irk_raw, rpa_le)}")
+    if raw:
+        print(f"  # bluez (little-endian): {irk_le}")
+        print(f"  # RPA: {_bdaddr(rpa_le)}  store_hint: {bool(store_hint)}")
+    print()
 
 
 def get_adapter_addresses() -> list[str]:
@@ -152,7 +196,7 @@ def read_devices(adapter_addr: str) -> list[Device]:
         if not info_file.exists():
             continue
 
-        cfg = configparser.ConfigParser()
+        cfg = configparser.ConfigParser(interpolation=None)
         cfg.read(str(info_file))
 
         name   = cfg.get("General", "Name", fallback=device_dir.name)
@@ -160,7 +204,11 @@ def read_devices(adapter_addr: str) -> list[Device]:
         if cfg.has_section("IdentityResolvingKey"):
             irk_le = cfg.get("IdentityResolvingKey", "Key", fallback=None)
 
-        devices.append(Device(adapter_addr, device_dir.name, name, irk_le))
+        bonded = any(cfg.has_section(sec) for sec in (
+            "LinkKey", "LongTermKey", "PeripheralLongTermKey", "SlaveLongTermKey",
+            "IdentityResolvingKey"))
+
+        devices.append(Device(adapter_addr, device_dir.name, name, irk_le, bonded))
 
     return devices
 
@@ -225,7 +273,6 @@ _MGMT_OP_READ_INFO       = 0x0004   # params: none, hci_index=<adapter>
 _MGMT_OP_SET_DISCOVERABLE  = 0x0006  # params: uint8 val, uint16 timeout
 _MGMT_OP_SET_CONNECTABLE   = 0x0007  # params: uint8 val
 _MGMT_OP_SET_BONDABLE      = 0x0009  # params: uint8 val
-_MGMT_OP_SET_IO_CAPABILITY = 0x0024  # params: uint8 capability
 
 
 _MGMT_EV_CMD_STATUS = 0x0002
@@ -315,6 +362,7 @@ def _mgmt_read_info(sock: socket.socket, hci_index: int,
         "bredr":       bool(cur & 0x0080),
         "le":          bool(cur & 0x0200),
         "secure_conn": bool(cur & 0x0800),
+        "privacy":     bool(cur & 0x2000),
     }
     if verbose:
         flags = " ".join(k for k, v in info.items() if v and k != "addr")
@@ -396,6 +444,46 @@ def _mgmt_teardown_pairing(sock: socket.socket, hci_index: int,
     _mgmt_cmd(sock, hci_index, _MGMT_OP_SET_PRIVACY,      struct.pack('<B', 0) + bytes(16))
     if re_enable_bredr:
         _mgmt_cmd(sock, hci_index, _MGMT_OP_SET_BREDR, struct.pack('<B', 1))
+
+
+def _restore_after_gatt_le_only(sock: socket.socket, hci_index: int,
+                                before: dict, verbose: bool = False) -> bool:
+    """
+    Undo _mgmt_prepare_bluez_gatt(invasive=True). Returns True if the adapter is
+    back in its earlier mode.
+
+    bluetoothd is restarted so that it reloads the keys of paired devices from
+    disk and reapplies its configured Secure Connections and privacy settings.
+    BR/EDR and SSP are restored first, in that order: the kernel rejects SSP
+    while BR/EDR is off, and Secure Connections while SSP is off. BlueZ 5.66
+    sends them in the wrong order itself.
+    """
+    if not _stop_bluetoothd(verbose=verbose) or _bluetoothd_active():
+        return False
+    try:
+        for opcode, value in (
+            (_MGMT_OP_SET_POWERED, False),  # the settings below need power off
+            (_MGMT_OP_SET_LE,      before["le"]),
+            (_MGMT_OP_SET_BREDR,   before["bredr"]),
+            (_MGMT_OP_SET_SSP,     before["ssp"]),
+        ):
+            _mgmt_cmd(sock, hci_index, opcode, struct.pack('<B', value), verbose=verbose)
+        _mgmt_cmd(sock, hci_index, _MGMT_OP_SET_PRIVACY,
+                  struct.pack('<B', 0) + bytes(16), verbose=verbose)
+    finally:
+        _start_bluetoothd(verbose=verbose)
+
+    # bluetoothd applies its settings shortly after the service is up.
+    keys = ("le", "bredr", "ssp", "secure_conn", "privacy")
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        now = _mgmt_read_info(sock, hci_index, verbose=verbose)
+        if now and all(now[k] == before[k] for k in keys):
+            if before["powered"] and not now["powered"]:
+                _ctl("power", "on")
+            return True
+        time.sleep(0.5)
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -631,9 +719,11 @@ def _mgmt_prepare_bluez_gatt(sock: socket.socket, hci_index: int,
 
 
 def _mgmt_irk_monitor(sock: socket.socket, stop: threading.Event,
-                      hci_index: int, raw: bool = False,
-                      verbose: bool = False) -> None:
+                      hci_index: int, adapter: str, raw: bool = False,
+                      verbose: bool = False, le_only: bool = False) -> None:
     seen_irks: set[str] = set()
+    irk_peers: set[bytes] = set()     # identity addresses that sent an IRK
+    no_irk_peers: set[bytes] = set()  # already reported as paired without one
     while not stop.is_set():
         if not select.select([sock], [], [], 0.5)[0]:
             continue
@@ -654,31 +744,59 @@ def _mgmt_irk_monitor(sock: socket.socket, stop: threading.Event,
             }.get(event_code, f"0x{event_code:04x}")
             print(f"[mgmt] {ev_name} idx={ev_hci_index} plen={param_len}  {params.hex()}")
 
-        if event_code == 0x0006 and len(params) >= 4:
+        if ev_hci_index != hci_index:
+            continue
+
+        if event_code == 0x0006 and le_only and len(params) >= 4:
             if struct.unpack_from('<I', params)[0] & 0x0080:
                 sock.send(_MGMT_HDR.pack(_MGMT_OP_SET_BREDR, hci_index, 1) + b'\x00')
                 if verbose:
                     print("[gatt] BR/EDR re-enabled by firmware/bluetoothd - disabling again")
             continue
 
-        if event_code != _MGMT_EV_IRK or len(params) < _NEW_IRK_FMT.size:
-            continue
+        if event_code == _MGMT_EV_AUTH_FAILED and len(params) >= 8:
+            _print_pairing_failed(adapter, _bdaddr(params[:6]), params[7])
 
-        store_hint, rpa_le, identity_le, _, irk_raw = _NEW_IRK_FMT.unpack_from(params)
-        irk_le = irk_raw.hex()
-        if irk_le in seen_irks:
-            continue
-        seen_irks.add(irk_le)
-        identity = _bdaddr(identity_le)
-        rpa = _bdaddr(rpa_le)
-        label = identity if identity_le != bytes(6) else rpa
-        print(f"\n=== IRK captured for {label} ===")
-        print("known_irks:")
-        print(f'  - irk: "{irk_le_to_be(irk_le)}"  # {label}')
-        if raw:
-            print(f"  # bluez (little-endian): {irk_le}")
-            print(f"  # RPA: {rpa}  store_hint: {bool(store_hint)}")
-        print()
+        # The kernel reports the IRK before the LTK, so an LTK on its own means
+        # the device paired without sharing an IRK.
+        elif event_code == _MGMT_EV_NEW_LONG_TERM_KEY and len(params) >= 8:
+            peer = params[1:7]
+            if peer not in irk_peers and peer not in no_irk_peers:
+                no_irk_peers.add(peer)
+                print(f"\n{_bdaddr(peer)} paired but did not share an IRK.")
+                print("Forget this machine on the device and try again. Devices with a "
+                      "fixed address have no IRK; track those by MAC address.\n")
+
+        elif event_code == _MGMT_EV_NEW_LINK_KEY and len(params) >= 8:
+            peer = params[1:7]
+            if peer not in irk_peers and peer not in no_irk_peers:
+                no_irk_peers.add(peer)
+                print(f"\n{_bdaddr(peer)} paired over Classic Bluetooth. If no IRK "
+                      "follows, remove the pairing on both sides:")
+                print(f"  bluetoothctl remove {_bdaddr(peer)}")
+                print("and run this tool again with --le-only.\n")
+
+        elif event_code == _MGMT_EV_IRK and len(params) >= _NEW_IRK_FMT.size:
+            irk_peers.add(params[7:13])
+            report_irk_event(params, seen_irks, raw)
+
+
+def _print_pairing_failed(adapter: str, address: str, status: int) -> None:
+    """Explain a failed pairing, including BlueZ rejecting an already bonded device."""
+    print(f"\nPairing with {address} failed "
+          f"({_MGMT_STATUS.get(status, f'0x{status:02x}')}).")
+    bonded = next((d for d in read_devices(adapter)
+                   if d.address.upper() == address and d.bonded), None)
+    if bonded is None:
+        print("Forget this machine on the device, then try again.\n")
+        return
+    print("This machine still has an earlier pairing with it, and BlueZ rejects "
+          "pairing again by default.")
+    if bonded.irk_le:
+        print("The IRK from that earlier pairing is:")
+        print_device(bonded)
+    print("To pair again, remove it here and forget this machine on the device:")
+    print(f"  bluetoothctl remove {address}\n")
 
 
 class _BlueZGattObject:
@@ -1354,26 +1472,7 @@ def cmd_monitor(args) -> None:
                 print(f"Warning: IRK event too short ({len(params)} bytes, expected 30)")
                 continue
 
-            store_hint, rpa_le, identity_le, identity_type, irk_raw = \
-                _NEW_IRK_FMT.unpack_from(params)
-
-            irk_le = irk_raw.hex()
-            if irk_le in seen_irks:
-                continue
-            seen_irks.add(irk_le)
-
-            identity = _bdaddr(identity_le)
-            rpa      = _bdaddr(rpa_le)
-            label    = identity if identity_le != bytes(6) else rpa
-
-            print(f"\n=== IRK captured for {label} ===")
-            print("# Paste into Home Assistant configuration.yaml:")
-            print("known_irks:")
-            print(f'  - irk: "{irk_le_to_be(irk_le)}"  # {label}')
-            if args.raw:
-                print(f"  # bluez (little-endian): {irk_le}")
-                print(f"  # RPA: {rpa}  store_hint: {bool(store_hint)}")
-            print()
+            report_irk_event(params, seen_irks, args.raw)
 
     except KeyboardInterrupt:
         print("\nStopped.")
@@ -1446,13 +1545,15 @@ def cmd_gatt(args) -> None:
     stop = threading.Event()
     monitor = threading.Thread(
         target=_mgmt_irk_monitor,
-        args=(sock, stop, hci_index, args.raw, args.verbose),
+        args=(sock, stop, hci_index, adapter, args.raw, args.verbose, args.le_only),
         daemon=True,
     )
 
     registered_app = False
     registered_adv = False
     registered_agent = False
+    before: dict = {}                # adapter mode before --le-only changed it
+    saved_props: dict = {}           # Adapter1 properties to put back on exit
 
     def _ok(label: str):
         def inner():
@@ -1472,12 +1573,21 @@ def cmd_gatt(args) -> None:
 
     try:
         if gatt_mode == "mgmt-prep":
+            info = _mgmt_read_info(sock, hci_index, verbose=args.verbose)
+            if not info:
+                print("[gatt] could not read the adapter state; --le-only not applied.")
+                return
             try:
                 adapter_props.Set("org.bluez.Adapter1", "Powered", dbus.Boolean(False))
                 time.sleep(0.5)
             except Exception as e:
-                if args.verbose:
-                    print(f"[gatt] could not power adapter off through BlueZ: {e}")
+                print(f"[gatt] could not power adapter off through BlueZ: {e}")
+            # While powered, the kernel accepts the key flush below but rejects
+            # LE-only mode, which would only break existing pairings.
+            if _mgmt_read_info(sock, hci_index).get("powered", True):
+                print("[gatt] adapter is still powered on; --le-only not applied.")
+                return
+            before = info
             _mgmt_prepare_bluez_gatt(sock, hci_index, verbose=args.verbose,
                                      invasive=True)
         else:
@@ -1505,6 +1615,7 @@ def cmd_gatt(args) -> None:
             ("Alias", args.name),
         ):
             try:
+                saved_props[prop] = adapter_props.Get("org.bluez.Adapter1", prop)
                 adapter_props.Set("org.bluez.Adapter1", prop, value)
             except Exception as e:
                 if args.verbose:
@@ -1529,7 +1640,11 @@ def cmd_gatt(args) -> None:
     except KeyboardInterrupt:
         print("\nStopped.")
     finally:
+        # A second Ctrl+C must not leave the adapter half restored.
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
         stop.set()
+        if monitor.is_alive():
+            monitor.join(timeout=5)
         try:
             if registered_adv:
                 adv_mgr.UnregisterAdvertisement(adv.path)
@@ -1545,13 +1660,22 @@ def cmd_gatt(args) -> None:
                 agent_mgr.UnregisterAgent(agent.PATH)
         except Exception:
             pass
-        try:
-            adapter_props.Set("org.bluez.Adapter1", "Discoverable", dbus.Boolean(False))
-        except Exception:
-            pass
-        if gatt_mode == "mgmt-prep":
-            _mgmt_cmd(sock, hci_index, _MGMT_OP_SET_ADVERTISING, struct.pack('<B', 0),
-                      verbose=args.verbose)
+        # Earlier versions never restored the alias, so do not "restore" our own
+        # name. An empty alias makes BlueZ use the system name again.
+        if saved_props.get("Alias") == args.name:
+            saved_props["Alias"] = ""
+        for prop, value in saved_props.items():
+            try:
+                adapter_props.Set("org.bluez.Adapter1", prop, value)
+            except Exception as e:
+                print(f"[gatt] could not restore Adapter1.{prop}: {e}")
+        if before:
+            print("Restoring the adapter and restarting bluetoothd ...")
+            if _restore_after_gatt_le_only(sock, hci_index, before, verbose=args.verbose):
+                print("Adapter restored.")
+            else:
+                print("Warning: the adapter is not fully back in its earlier mode.")
+                print("Run:  sudo systemctl restart bluetooth")
         sock.close()
         print("GATT capture stopped.")
 
@@ -1594,8 +1718,8 @@ Other commands:
     )
     parser.add_argument(
         "--le-only", dest="le_only", action="store_true",
-        help="Force LE-only mode for Realtek/dual-mode adapters (stops bluetoothd temporarily, "
-             "restores on exit)",
+        help="Force LE-only mode for Realtek/dual-mode adapters (disconnects other Bluetooth "
+             "devices; restores the adapter and restarts bluetoothd on exit)",
     )
     parser.add_argument(
         "--name", default="IRK Capture",

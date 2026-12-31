@@ -47,7 +47,8 @@ passed.
 - Python 3.8+
 - `python3-dbus` and `python3-gi` — required for IRK capture
   (`sudo apt install python3-dbus python3-gi` on Debian/Ubuntu/Raspberry Pi OS)
-- `cryptography` package (`pip install cryptography`) — needed for `verify` only
+- `cryptography` package (`sudo apt install python3-cryptography`) — needed for `verify`,
+  and to check a captured IRK against the phone's address (optional)
 - `pexpect` package (`pip install pexpect`) — needed for `pair` only
 - `sudo` access required
 
@@ -77,12 +78,17 @@ Waiting for your phone to pair ...  (Ctrl+C to cancel)
 === IRK captured for XX:XX:XX:XX:XX:XX ===
 known_irks:
   - irk: "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"  # XX:XX:XX:XX:XX:XX
+  # IRK check: verified
 ```
 
 On your phone, open Settings → Bluetooth and tap the machine's hostname to pair.
 
 > **Tip:** If your phone shows the machine as *already paired*, tap **Forget This
 > Device** on the phone first — an IRK is only exchanged during a fresh pairing.
+>
+> If this machine still has the old pairing, BlueZ rejects the new one. Either read
+> the IRK it already stored with `sudo python3 irk_extractor.py list`, or remove the
+> old pairing with `bluetoothctl remove XX:XX:XX:XX:XX:XX` and pair again.
 
 ### Samsung Galaxy phones
 
@@ -96,8 +102,9 @@ sudo python3 irk_extractor.py --profile keyboard
 ### If no IRK appears (dual-mode adapters)
 
 On some USB Bluetooth dongles, the phone bonds over Classic Bluetooth instead of BLE
-and no IRK is exchanged. `--le-only` fixes this by temporarily stopping the Bluetooth
-service, switching the adapter to BLE-only, capturing the IRK, then restoring everything:
+and no IRK is exchanged. `--le-only` fixes this by switching the adapter to BLE-only
+during the capture. On exit it restores the adapter and restarts the Bluetooth service.
+Other Bluetooth devices connected to this machine are disconnected while it runs:
 
 ```bash
 sudo python3 irk_extractor.py --le-only
